@@ -3563,6 +3563,58 @@ def resolve_provider_client(
         return (_to_async_client(client, final_model, is_vision=is_vision) if async_mode
                 else (client, final_model))
 
+    # ── MiniMax (OAuth token → per-request callable) ───────────────────
+    if provider == "minimax":
+        # MiniMax OAuth tokens live in ~/.hermes/auth.json providers.minimax-oauth.
+        # The token expires ~15 min after issue; use a callable so each request
+        # gets a fresh bearer instead of a stale one that 401s.
+        try:
+            from hermes_cli.auth import resolve_minimax_oauth_runtime_credentials
+        except ImportError:
+            logger.warning(
+                "resolve_provider_client: minimax requested but "
+                "hermes_cli.auth not available"
+            )
+            return None, None
+        try:
+            creds = resolve_minimax_oauth_runtime_credentials(as_token_provider=True)
+        except Exception as exc:
+            logger.warning(
+                "resolve_provider_client: minimax OAuth not available (%s)", exc
+            )
+            return None, None
+        base_url = str(creds.get("base_url", "")).rstrip("/")
+        final_model = _normalize_resolved_model(
+            model or "MiniMax-M3", provider
+        )
+        # MiniMax speaks Anthropic Messages protocol at /anthropic endpoint.
+        # Build a native Anthropic SDK client and wrap in the auxiliary adapter.
+        try:
+            from anthropic import Anthropic
+        except ImportError:
+            logger.warning("resolve_provider_client: anthropic SDK not installed")
+            return None, None
+        # api_key is a zero-arg callable — call it once to get a fresh bearer
+        # token string.  The Anthropic SDK stores this as a plain string and
+        # does NOT auto-refresh, so we accept one fresh token per aux call
+        # rather than passing the callable (which SDK would mis-handle as a
+        # header value).  Long sessions should call with as_token_provider=True
+        # per-request; for aux tasks the token lifetime (15 min) is sufficient.
+        try:
+            api_key_str = creds["api_key"]()
+        except Exception as exc:
+            logger.warning("resolve_provider_client: failed to get minimax token (%s)", exc)
+            return None, None
+        real_client = Anthropic(api_key=api_key_str, base_url=base_url)
+        aux_client = AnthropicAuxiliaryClient(
+            real_client, final_model,
+            api_key=str(creds["api_key"]),  # string version for diagnostics
+            base_url=base_url,
+            is_oauth=True,
+        )
+        return (_to_async_client(aux_client, final_model, is_vision=is_vision) if async_mode
+                else (aux_client, final_model))
+
     # ── Custom endpoint (OPENAI_BASE_URL + OPENAI_API_KEY) ───────────
     if provider == "custom":
         if explicit_base_url:
@@ -3967,7 +4019,7 @@ def resolve_provider_client(
         return (_to_async_client(client, final_model, is_vision=is_vision) if async_mode
                 else (client, final_model))
 
-    elif pconfig.auth_type in {"oauth_device_code", "oauth_external"}:
+    elif pconfig.auth_type in {"oauth_device_code", "oauth_external", "oauth_minimax"}:
         # OAuth providers — route through their specific try functions
         if provider == "nous":
             return resolve_provider_client("nous", model, async_mode)
@@ -3975,6 +4027,12 @@ def resolve_provider_client(
             return resolve_provider_client("openai-codex", model, async_mode)
         if provider == "xai-oauth":
             return resolve_provider_client("xai-oauth", model, async_mode)
+        if provider == "minimax-oauth":
+            # MiniMax OAuth uses the same token-based auth as the main model.
+            # Route to the minimax provider handler which knows how to build
+            # the client with OAuth tokens from auth.json.
+            return resolve_provider_client("minimax", model, async_mode,
+                                            is_vision=is_vision)
         # Other OAuth providers not directly supported
         logger.warning("resolve_provider_client: OAuth provider %s not "
                        "directly supported, try 'auto'", provider)
